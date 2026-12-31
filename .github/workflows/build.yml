@@ -1,0 +1,117 @@
+name: PS5 build
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ELF: VImodloader-beta-0.36.1.elf
+  LLVM: /usr/lib/llvm-18/bin
+  LLVM_CONFIG: /usr/bin/llvm-config-18
+
+jobs:
+  build:
+    if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out VIModLoader
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang-18 llvm-18 llvm-18-dev lld-18 cmake meson ninja-build \
+            pkg-config python3 python3-pyelftools git unzip wget curl xz-utils libdigest-sha-perl
+
+      - name: Test controller input, pause menu, conversion, saves and log retention
+        run: |
+          for test in pc_mapping conversion; do
+            clang++-18 -std=c++17 -pthread -Wall -Wextra -Werror "tests/$test.cpp" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
+          clang++-18 -std=c++17 tests/keymap_bundle.cpp port/rt/vfs.cpp -o "$RUNNER_TEMP/keymap-bundle"
+          "$RUNNER_TEMP/keymap-bundle"
+          clang++-18 -std=c++17 tests/pause_menu.cpp payload/manage/ingame.cpp -o "$RUNNER_TEMP/pause-menu"
+          "$RUNNER_TEMP/pause-menu"
+          for test in keymap_setting log_tail; do
+            clang-18 -std=gnu11 -Wall -Wextra -Werror "tests/$test.c" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
+
+      - name: Check out the SDK revision with 14.42 support
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ps5-payload-dev/sdk
+          ref: dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
+          path: .ci-sdk-source
+          persist-credentials: false
+
+      - name: Install PS5 SDK and libc++
+        working-directory: .ci-sdk-source
+        run: |
+          export PS5_PAYLOAD_SDK="$RUNNER_TEMP/ps5-payload-sdk"
+          make DESTDIR="$PS5_PAYLOAD_SDK" install
+          ./libcxx.sh
+          test -s "$PS5_PAYLOAD_SDK/toolchain/prospero.mk"
+          test -s "$PS5_PAYLOAD_SDK/target/include/c++/v1/vector"
+          echo "PS5_PAYLOAD_SDK=$PS5_PAYLOAD_SDK" >> "$GITHUB_ENV"
+
+      - name: Fetch pinned project dependencies
+        run: sh ./dependencies.sh
+
+      - name: Build and verify the current ELF
+        run: |
+          set -euo pipefail
+          make PS5_PAYLOAD_SDK="$PS5_PAYLOAD_SDK" LLVM="$LLVM" LLVM_CONFIG="$LLVM_CONFIG" TMPDIR="$RUNNER_TEMP"
+          file="out/consola/vimodloader/$ELF"
+          test -s "$file"
+          "$LLVM/llvm-readelf" --file-header "$file"
+          mkdir -p dist
+          cp "$file" LICENSE THIRD-PARTY.md dist/
+          cp payload/screen/ARTWORK.md dist/
+          printf '%s\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA" > dist/SOURCE.txt
+          (cd dist && sha256sum "$ELF" > SHA256SUMS && sha256sum -c SHA256SUMS)
+
+      - name: Upload this build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VIModLoader-PS5
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download the verified artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: VIModLoader-PS5
+          path: dist
+      - name: Attach build to the tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+          assets=("$ELF" SHA256SUMS LICENSE THIRD-PARTY.md ARTWORK.md SOURCE.txt)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag \
+              --prerelease --title "VIModLoader PS5 $GITHUB_REF_NAME" \
+              --notes "Single-player beta. Back up your mod saves first. Source and build instructions in $(cat SOURCE.txt)."
+          fi
